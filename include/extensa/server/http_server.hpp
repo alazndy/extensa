@@ -37,7 +37,8 @@ struct ServerConfig {
     float default_temperature{0.7f};
     float default_top_p{0.95f};
     int32_t default_top_k{40};
-    std::string api_key;              // empty = no Bearer/x-api-key auth required
+    std::string api_key;              // accepted keys, one per line; empty = auth off
+    std::string cors_origin{"*"};     // "*" = any web page, "none" = no web page, or one exact origin
 };
 
 struct ServerHooks {
@@ -59,6 +60,7 @@ struct HttpRequest {
     std::string x_api_key;
     std::string anthropic_version;
     std::string anthropic_beta;
+    std::string origin;
     std::string content_type;
     size_t content_length{0};
     bool has_content_length{false};
@@ -97,6 +99,12 @@ HttpReadStatus read_http_request(socket_t fd,
 
 // Constant-time auth check accepting `Authorization: Bearer <key>` or `x-api-key: <key>`.
 bool is_http_authorized(const HttpRequest& req, const ServerConfig& cfg);
+
+// Turns api-key file text into the ServerConfig::api_key form: one key per line, no blanks or # comments.
+std::string parse_api_keys(std::string_view text);
+
+// False only for a browser request (it carries Origin) that cors_origin does not allow.
+bool is_origin_allowed(const HttpRequest& req, const ServerConfig& cfg);
 
 // Non-blocking peer disconnect check using poll/WSAPoll + non-blocking MSG_PEEK.
 bool is_client_disconnected(socket_t fd);

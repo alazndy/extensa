@@ -1951,6 +1951,39 @@ void test_http_transport_helpers() {
         req.authorization = "Bearer secret-12";
         EXTENSA_ASSERT(!is_http_authorized(req, cfg));
 
+        // Several keys, one per line; blank lines and # comments are ignored.
+        cfg.api_key = parse_api_keys("# team\n  alpha-key \r\n\n\t# old-key\nbeta-key\n");
+        EXTENSA_ASSERT(cfg.api_key == "alpha-key\nbeta-key");
+        EXTENSA_ASSERT(parse_api_keys("\n# only comments\n").empty());
+        req.x_api_key.clear();
+        req.authorization = "Bearer alpha-key";
+        EXTENSA_ASSERT(is_http_authorized(req, cfg));
+        req.authorization = "Bearer beta-key";
+        EXTENSA_ASSERT(is_http_authorized(req, cfg));
+        req.authorization = "Bearer old-key";
+        EXTENSA_ASSERT(!is_http_authorized(req, cfg));
+        req.authorization = "Bearer alpha-key\nbeta-key";
+        EXTENSA_ASSERT(!is_http_authorized(req, cfg));
+        req.authorization = "Bearer ";
+        req.x_api_key.clear();
+        EXTENSA_ASSERT(!is_http_authorized(req, cfg));
+
+        // CORS origin allow-list
+        HttpRequest web;
+        EXTENSA_ASSERT(parse_http_headers("GET /health HTTP/1.1\r\nOrigin: https://evil.example", web));
+        EXTENSA_ASSERT(web.origin == "https://evil.example");
+        ServerConfig cors;
+        EXTENSA_ASSERT(is_origin_allowed(web, cors));  // default "*"
+        cors.cors_origin = "none";
+        EXTENSA_ASSERT(!is_origin_allowed(web, cors));
+        cors.cors_origin = "https://ui.example";
+        EXTENSA_ASSERT(!is_origin_allowed(web, cors));
+        web.origin = "https://ui.example";
+        EXTENSA_ASSERT(is_origin_allowed(web, cors));
+        web.origin.clear();  // non-browser clients send no Origin
+        cors.cors_origin = "none";
+        EXTENSA_ASSERT(is_origin_allowed(web, cors));
+
         // Malformed headers
         HttpRequest bad;
         EXTENSA_ASSERT(!parse_http_headers("BADLINE", bad));

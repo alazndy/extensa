@@ -119,11 +119,19 @@ bool send_str(socket_t fd, std::string_view s) {
     return send_all(fd, s.data(), s.size());
 }
 
+// Set once by the server before its threads start.
+std::string g_cors_origin{"*"};
+
+std::string cors_headers() {
+    if (g_cors_origin == "none") return {};
+    return "Access-Control-Allow-Origin: " + g_cors_origin +
+           "\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\n";
+}
+
 void send_json_response(socket_t fd, int status, const char* status_text, const std::string& body) {
     std::string hdr = "HTTP/1.1 " + std::to_string(status) + " " + status_text +
-                      "\r\nContent-Type: application/json\r\n"
-                      "Access-Control-Allow-Origin: *\r\n"
-                      "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\n"
+                      "\r\nContent-Type: application/json\r\n" +
+                      cors_headers() +
                       "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
                       "Connection: close\r\n"
                       "Content-Length: " +
@@ -482,6 +490,8 @@ bool parse_http_headers(std::string_view raw_headers, HttpRequest& req, std::str
             }
         } else if (key == "authorization") {
             req.authorization = val;
+        } else if (key == "origin") {
+            req.origin = val;
         } else if (key == "x-api-key") {
             req.x_api_key = val;
         } else if (key == "anthropic-version") {
@@ -597,6 +607,22 @@ HttpReadStatus read_http_request(socket_t fd,
     return HttpReadStatus::Ok;
 }
 
+namespace {
+
+// Checks every key without early exit, so timing does not reveal which one matched.
+bool matches_any_key(std::string_view token, std::string_view keys) {
+    if (token.empty()) return false;
+    bool ok = false;
+    while (!keys.empty()) {
+        const size_t eol = keys.find('\n');
+        ok |= constant_time_eq(token, keys.substr(0, eol));
+        keys.remove_prefix(eol == std::string_view::npos ? keys.size() : eol + 1);
+    }
+    return ok;
+}
+
+}  // namespace
+
 bool is_http_authorized(const HttpRequest& req, const ServerConfig& cfg) {
     if (cfg.api_key.empty()) return true;
 
@@ -604,11 +630,30 @@ bool is_http_authorized(const HttpRequest& req, const ServerConfig& cfg) {
     if (req.authorization.size() > 7u &&
         iequals_ascii(std::string_view(req.authorization).substr(0, 7u), "Bearer ")) {
         const std::string_view token = std::string_view(req.authorization).substr(7u);
-        bearer_ok = constant_time_eq(token, cfg.api_key);
+        bearer_ok = matches_any_key(token, cfg.api_key);
     }
 
-    const bool x_api_key_ok = !req.x_api_key.empty() && constant_time_eq(req.x_api_key, cfg.api_key);
-    return bearer_ok || x_api_key_ok;
+    return bearer_ok || matches_any_key(req.x_api_key, cfg.api_key);
+}
+
+std::string parse_api_keys(std::string_view text) {
+    std::string keys;
+    while (!text.empty()) {
+        const size_t eol = text.find('\n');
+        std::string_view line = text.substr(0, eol);
+        text.remove_prefix(eol == std::string_view::npos ? text.size() : eol + 1);
+        const size_t first = line.find_first_not_of(" \t\r");
+        if (first == std::string_view::npos || line[first] == '#') continue;
+        line = line.substr(first, line.find_last_not_of(" \t\r") - first + 1);
+        if (!keys.empty()) keys += '\n';
+        keys += line;
+    }
+    return keys;
+}
+
+bool is_origin_allowed(const HttpRequest& req, const ServerConfig& cfg) {
+    if (cfg.cors_origin == "*" || req.origin.empty()) return true;
+    return cfg.cors_origin != "none" && req.origin == cfg.cors_origin;
 }
 
 bool is_client_disconnected(socket_t fd) {
@@ -1386,9 +1431,8 @@ void handle_chat_completions(socket_t fd,
             const std::string hdr =
                 "HTTP/1.1 200 OK\r\n"
                 "Content-Type: text/event-stream\r\n"
-                "Cache-Control: no-cache\r\n"
-                "Access-Control-Allow-Origin: *\r\n"
-                "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\n"
+                "Cache-Control: no-cache\r\n" +
+                cors_headers() +
                 "Transfer-Encoding: chunked\r\n"
                 "Connection: close\r\n\r\n";
             if (!send_str(fd, hdr)) return false;
@@ -1604,9 +1648,8 @@ void handle_anthropic_messages(socket_t fd,
             const std::string hdr =
                 "HTTP/1.1 200 OK\r\n"
                 "Content-Type: text/event-stream\r\n"
-                "Cache-Control: no-cache\r\n"
-                "Access-Control-Allow-Origin: *\r\n"
-                "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\n"
+                "Cache-Control: no-cache\r\n" +
+                cors_headers() +
                 "Transfer-Encoding: chunked\r\n"
                 "Connection: close\r\n\r\n";
             if (!send_str(fd, hdr)) return false;
@@ -2014,6 +2057,9 @@ int run_openai_server(const ServerHooks& hooks,
     SocketQueue work_queue;
     std::atomic<bool> sleeping_flag{hooks.is_awake ? !hooks.is_awake() : false};
 
+    g_cors_origin = cfg.cors_origin;
+
+
     // Dedicated accept/fast-path thread so /health, /v1/models, and OPTIONS never block behind long prefills.
     std::thread accept_thread([&]() {
         while (!g_stop.load(std::memory_order_acquire)) {
@@ -2046,7 +2092,10 @@ int run_openai_server(const ServerHooks& hooks,
                 std::string rerr;
                 const HttpReadStatus rst = read_http_request(cfd, req, /*idle_timeout_ms=*/2000, kMaxHttpBodyBytes, &rerr);
                 if (rst == HttpReadStatus::Ok) {
-                    if (req.method == "OPTIONS") {
+                    if (!is_origin_allowed(req, cfg)) {
+                        send_error_response(cfd, /*anthropic_format=*/false, 403, "Forbidden",
+                                            "permission_error", "origin not allowed");
+                    } else if (req.method == "OPTIONS") {
                         send_json_response(cfd, 200, "OK", "{}");
                     } else if (req.method == "GET" && (req.path == "/health" || req.path == "/")) {
                         const bool sleeping = sleeping_flag.load(std::memory_order_acquire);
@@ -2132,7 +2181,10 @@ int run_openai_server(const ServerHooks& hooks,
                                 "invalid_request_error",
                                 read_err.empty() ? "malformed HTTP request" : read_err);
         } else if (rst == HttpReadStatus::Ok) {
-            if (req.method == "OPTIONS") {
+            if (!is_origin_allowed(req, cfg)) {
+                send_error_response(cfd, /*anthropic_format=*/false, 403, "Forbidden",
+                                    "permission_error", "origin not allowed");
+            } else if (req.method == "OPTIONS") {
                 send_json_response(cfd, 200, "OK", "{}");
             } else if (req.method == "GET" && (req.path == "/health" || req.path == "/")) {
                 const bool sleeping = hooks.is_awake ? !hooks.is_awake() : false;

@@ -180,7 +180,8 @@ printf '{"type":"object","properties":{"name":{"type":"string"},"version":{"type
 | `--json-object` / `--json-schema <PATH>` | off | Enforce valid JSON object or OpenAI JSON Schema via compiled PDA with `0.00 ms` forced-token speculation (`generate`) |
 | `--host` / `--port` | `127.0.0.1` / `8087` | Bind address and TCP port (`serve`) |
 | `--model-name <ID>` | `qwen4-35b-a3b` | Model ID advertised by `/v1/models` |
-| `--api-key-file <PATH>` | none | Constant-time `Authorization: Bearer <key>` or `x-api-key: <key>` auth on `/v1/*` and `/metrics` (`/health` stays open) |
+| `--api-key-file <PATH>` | none | Constant-time `Authorization: Bearer <key>` or `x-api-key: <key>` auth on `/v1/*` and `/metrics` (`/health` stays open). One key per line; `#` lines are comments |
+| `--cors-origin <origin>` | `*` | Allowed browser origin. `none` blocks all web pages; other origins get `403` |
 | `--idle-sleep <SEC>` | `0` (off) | Release 100% of VRAM & host experts after `SEC` idle seconds; auto-wake on next request |
 | `--prefix-cache-disk-mib <N>` | auto (`2048` in `serve` if `>= 16 GiB` free disk; `0` in CLI) | NVMe disk budget in MiB for persisting `>= 2,048`-token v2 Radix Prefix Cache checkpoints across `--idle-sleep` and server restarts (pass `0` to disable; LRU eviction, always leaves `>= 4 GiB` free disk space; `qwen4_moe`) |
 | `--prefix-cache-dir <PATH>` | `$XDG_CACHE_HOME/extensa/prefix-cache` | Directory for persistent Radix Prefix Cache checkpoints when `--prefix-cache-disk-mib > 0` (falls back to `~/.cache/extensa/prefix-cache`) |

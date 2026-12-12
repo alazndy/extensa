@@ -108,7 +108,7 @@ void print_usage() {
         "  extensa dump-logits <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --out FILE.f32\n"
         "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--ple-cache-mb N]\n"
         "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N]\n"
-        "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--idle-sleep SEC]\n"
+        "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--cors-origin ORIGIN|none] [--idle-sleep SEC]\n"
         "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--effort low|high|xhigh|off] [--buffered-ple]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N]\n"
         "\n"
@@ -130,14 +130,8 @@ bool load_api_key_file(const std::string& path, std::string& out_key, std::strin
         err = "cannot open api-key file: " + path;
         return false;
     }
-    std::string line;
-    std::getline(ifs, line);
-    while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ' || line.back() == '\t')) {
-        line.pop_back();
-    }
-    size_t start = 0;
-    while (start < line.size() && (line[start] == ' ' || line[start] == '\t')) ++start;
-    out_key = line.substr(start);
+    const std::string text{std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>()};
+    out_key = extensa::server::parse_api_keys(text);
     if (out_key.empty()) {
         err = "api-key file is empty: " + path;
         return false;
@@ -751,6 +745,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
                     uint16_t port,
                     const std::string& model_name,
                     const std::string& api_key_file,
+                    const std::string& cors_origin,
                     uint32_t idle_sleep_sec,
                     float default_temp,
                     float default_top_p,
@@ -962,6 +957,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
     scfg.default_top_p = default_top_p;
     scfg.default_top_k = default_top_k;
     scfg.api_key = std::move(api_key);
+    scfg.cors_origin = cors_origin;
 
     server::ServerHooks hooks;
     hooks.ensure_awake = wake_up;
@@ -1295,6 +1291,7 @@ int cmd_serve_inkling2(const std::string& model_dir,
                        uint16_t port,
                        const std::string& model_name,
                        const std::string& api_key_file,
+                       const std::string& cors_origin,
                        uint32_t idle_sleep_sec,
                        float default_temp,
                        float default_top_p,
@@ -1376,6 +1373,7 @@ int cmd_serve_inkling2(const std::string& model_dir,
     scfg.default_top_p = default_top_p;
     scfg.default_top_k = default_top_k;
     scfg.api_key = std::move(api_key);
+    scfg.cors_origin = cors_origin;
 
     server::ServerHooks hooks;
     hooks.ensure_awake = wake_up;
@@ -1427,6 +1425,7 @@ int main(int argc, char** argv) {
     uint16_t port = 8087;
     std::string model_name;
     std::string api_key_file;
+    std::string cors_origin = "*";
     uint32_t idle_sleep_sec = 0;
     bool direct_ple = true;
     bool q4_kv = false;
@@ -1494,6 +1493,8 @@ int main(int argc, char** argv) {
             model_name = argv[++i];
         } else if (a == "--api-key-file" && i + 1 < argc) {
             api_key_file = argv[++i];
+        } else if (a == "--cors-origin" && i + 1 < argc) {
+            cors_origin = argv[++i];
         } else if (a == "--idle-sleep" && i + 1 < argc) {
             idle_sleep_sec = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (a == "--vram-headroom" && i + 1 < argc) {
@@ -1654,7 +1655,7 @@ int main(int argc, char** argv) {
         if (cmd == "serve") {
             const float serve_temp = temp_set ? temperature : 0.7f;
             return cmd_serve_qwen4(model_dir, lora_dir, lora_scale, dflash_dir, spec_window, expert_profile, host, port,
-                                   eff_name, api_key_file, idle_sleep_sec, serve_temp, top_p, top_k, effort, ctx_tokens,
+                                   eff_name, api_key_file, cors_origin, idle_sleep_sec, serve_temp, top_p, top_k, effort, ctx_tokens,
                                    q4_kv, kv_mode_explicit, direct_ple, vram_headroom_mib, ple_cache_mb, expert_store,
                                    prefix_cache_opts, prefix_cache_explicit);
         }
@@ -1709,7 +1710,7 @@ int main(int argc, char** argv) {
         }
         if (cmd == "serve") {
             const float serve_temp = temp_set ? temperature : 0.7f;
-            return cmd_serve_inkling2(model_dir, host, port, eff_name, api_key_file, idle_sleep_sec,
+            return cmd_serve_inkling2(model_dir, host, port, eff_name, api_key_file, cors_origin, idle_sleep_sec,
                                       serve_temp, top_p, top_k, effort, ctx_tokens, eff_headroom);
         }
 #else
