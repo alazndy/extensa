@@ -7,6 +7,7 @@ int main() {
     test_streaming_tool_call_parser();
     test_tool_choice_runner();
     test_anthropic_protocol();
+    test_completion_request();
     test_http_transport_helpers();
     test_p1_cpu_topology_physical_cores();
     test_p1_iouring_timeout_and_pread_fallback();

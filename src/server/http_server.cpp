@@ -611,6 +611,33 @@ bool is_http_authorized(const HttpRequest& req, const ServerConfig& cfg) {
     return bearer_ok || x_api_key_ok;
 }
 
+bool parse_completion_request(const json::Value& root, CompletionRequest& out, std::string& err) {
+    out = CompletionRequest{};
+    const auto* p = root.get("prompt");
+    if (p && p->is_array() && p->as_array().size() == 1) p = &p->as_array()[0];
+    if (!p || !p->is_string()) {
+        err = "prompt must be a string (batched prompts are not supported)";
+        return false;
+    }
+    out.prompt = p->as_string();
+    if (const auto* s = root.get("suffix"); s && !s->is_null()) {
+        err = "suffix is not supported";
+        return false;
+    }
+    if (out.prompt.empty()) {
+        err = "prompt is empty";
+        return false;
+    }
+    if (const auto* e = root.get("echo"); e && e->as_bool(false)) err = "echo is not supported";
+    if (const auto* l = root.get("logprobs"); l && !l->is_null()) err = "logprobs is not supported";
+    for (const char* key : {"n", "best_of"}) {
+        if (const auto* v = root.get(key); v && v->is_number() && v->as_i64(1) != 1) {
+            err = std::string(key) + " other than 1 is not supported";
+        }
+    }
+    return err.empty();
+}
+
 bool is_client_disconnected(socket_t fd) {
     return compat::socket_is_disconnected(fd);
 }
@@ -629,6 +656,7 @@ enum class StopReasonKind : uint8_t {
 struct GenerationParams {
     std::string req_id;
     std::vector<tokenizer::ChatMessage> messages;
+    std::vector<int32_t> raw_prompt_ids;  // when set, used instead of the chat template
     std::vector<RawImagePayload> images;
     tokenizer::ChatOptions chat_opts;
     ToolParamSchemas tool_schemas;
@@ -693,7 +721,9 @@ void run_generation(socket_t fd,
                     GenerationResult& res) {
     res = GenerationResult{};
 
-    const auto prompt_ids = tok.encode_chat(params.messages, params.chat_opts);
+    const auto prompt_ids = params.raw_prompt_ids.empty()
+                                ? tok.encode_chat(params.messages, params.chat_opts)
+                                : params.raw_prompt_ids;
     if (prompt_ids.empty() || prompt_ids.size() >= engine.max_ctx()) {
         res.prompt_invalid = true;
         res.err = "prompt empty or exceeds context length";
@@ -1056,6 +1086,110 @@ void run_generation(socket_t fd,
                  stop_reason_log_label(res.stop_reason));
 }
 
+void apply_sampling_params(const json::Value& root, const ServerConfig& cfg, GenerationParams& gen) {
+    gen.sampling.seed = next_random_seed();
+    gen.sampling.temperature = cfg.default_temperature;
+    gen.sampling.top_p = cfg.default_top_p;
+    gen.sampling.top_k = cfg.default_top_k;
+    if (const auto* t = root.get("temperature"); t && t->is_number()) {
+        gen.sampling.temperature = static_cast<float>(t->as_f64(gen.sampling.temperature));
+    }
+    if (const auto* tp = root.get("top_p"); tp && tp->is_number()) {
+        gen.sampling.top_p = static_cast<float>(tp->as_f64(gen.sampling.top_p));
+    }
+    if (const auto* tk = root.get("top_k"); tk && tk->is_number()) {
+        gen.sampling.top_k = static_cast<int32_t>(tk->as_i64(gen.sampling.top_k));
+    }
+    if (const auto* rp = root.get("repetition_penalty"); rp && rp->is_number()) {
+        gen.sampling.repetition_penalty = static_cast<float>(rp->as_f64(1.0));
+    }
+    if (const auto* sd = root.get("seed"); sd && sd->is_number()) {
+        gen.sampling.seed = static_cast<uint64_t>(sd->as_i64(0));
+    }
+
+    if (const auto* st = root.get("stop")) {
+        if (st->is_string() && !st->as_string().empty()) {
+            gen.stop_sequences.push_back(st->as_string());
+        } else if (st->is_array()) {
+            for (const auto& s : st->as_array()) {
+                if (s.is_string() && !s.as_string().empty()) gen.stop_sequences.push_back(s.as_string());
+            }
+        }
+    }
+}
+
+void handle_completions(socket_t fd,
+                        const std::string& body,
+                        ServeEngine& engine,
+                        const tokenizer::TiktokenTokenizer& tok,
+                        const ServerConfig& cfg) {
+    auto bad_request = [fd](const std::string& msg) {
+        send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request", "invalid_request_error", msg);
+    };
+    const auto parsed = json::parse(body);
+    if (!parsed.ok || !parsed.value.is_object()) return bad_request("invalid JSON body");
+    const json::Value& root = parsed.value;
+    std::string err;
+    CompletionRequest creq;
+    if (!parse_completion_request(root, creq, err)) return bad_request(err);
+
+    GenerationParams gen;
+    gen.req_id = "cmpl-extensa-" + std::to_string(std::time(nullptr)) + "-" +
+                 std::to_string(g_req_seq.fetch_add(1, std::memory_order_relaxed));
+    gen.raw_prompt_ids = tok.encode(creq.prompt);
+    gen.chat_opts.reasoning_effort = "off";
+    gen.max_tokens = cfg.default_max_tokens;
+    if (const auto* mt = root.get("max_tokens"); mt && mt->is_number()) {
+        gen.max_tokens = static_cast<uint32_t>(std::max<int64_t>(1, mt->as_i64(gen.max_tokens)));
+    }
+    apply_sampling_params(root, cfg, gen);
+    const auto* st = root.get("stream");
+    const bool stream = st && st->as_bool(false);
+
+    const std::string head = "{\"id\":\"" + gen.req_id + "\",\"object\":\"text_completion\",\"created\":" +
+                             std::to_string(std::time(nullptr)) + ",\"model\":\"" + json_escape(cfg.model_id) + "\"";
+    auto choice = [](std::string_view text, const char* finish) {
+        return ",\"choices\":[{\"index\":0,\"text\":\"" + json_escape(text) + "\",\"logprobs\":null,\"finish_reason\":" +
+               (finish ? "\"" + std::string(finish) + "\"" : std::string("null")) + "}]";
+    };
+
+    std::string text;
+    GenerationCallbacks cb;
+    cb.on_text_delta = [&](bool, std::string_view delta) -> bool {
+        text.append(delta);
+        return !stream || send_sse_chunk(fd, head + choice(delta, nullptr) + "}");
+    };
+    if (stream) {
+        cb.on_prefill_done = [fd](uint32_t, uint32_t) -> bool {
+            return send_str(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
+                                    "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\n"
+                                    "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+        };
+    }
+
+    GenerationResult res;
+    run_generation(fd, gen, engine, tok, cb, res);
+    if (res.prompt_invalid) return bad_request(res.err);
+    if (res.prefill_failed) {
+        send_error_response(fd, /*anthropic_format=*/false, 500, "Internal Server Error", "server_error", res.err);
+        return;
+    }
+    if (!res.client_alive || res.stop_reason == StopReasonKind::Cancelled) return;
+
+    const char* finish = res.stop_reason == StopReasonKind::MaxTokens ? "length"
+                         : res.stop_reason == StopReasonKind::Error   ? "error"
+                                                                      : "stop";
+    const std::string usage = ",\"usage\":{\"prompt_tokens\":" + std::to_string(res.prompt_tokens) +
+                              ",\"completion_tokens\":" + std::to_string(res.completion_tokens) +
+                              ",\"total_tokens\":" + std::to_string(res.prompt_tokens + res.completion_tokens) + "}";
+    if (stream) {
+        send_sse_chunk(fd, head + choice("", finish) + usage + "}");
+        send_sse_done(fd);
+    } else {
+        send_json_response(fd, 200, "OK", head + choice(text, finish) + usage + "}");
+    }
+}
+
 void handle_chat_completions(socket_t fd,
                              const std::string& body,
                              ServeEngine& engine,
@@ -1169,40 +1303,12 @@ void handle_chat_completions(socket_t fd,
         gen.max_tokens = static_cast<uint32_t>(std::max<int64_t>(1, mt2->as_i64(gen.max_tokens)));
     }
 
-    gen.sampling.seed = next_random_seed();
-    gen.sampling.temperature = cfg.default_temperature;
-    gen.sampling.top_p = cfg.default_top_p;
-    gen.sampling.top_k = cfg.default_top_k;
-    if (const auto* t = root.get("temperature"); t && t->is_number()) {
-        gen.sampling.temperature = static_cast<float>(t->as_f64(gen.sampling.temperature));
-    }
-    if (const auto* tp = root.get("top_p"); tp && tp->is_number()) {
-        gen.sampling.top_p = static_cast<float>(tp->as_f64(gen.sampling.top_p));
-    }
-    if (const auto* tk = root.get("top_k"); tk && tk->is_number()) {
-        gen.sampling.top_k = static_cast<int32_t>(tk->as_i64(gen.sampling.top_k));
-    }
-    if (const auto* rp = root.get("repetition_penalty"); rp && rp->is_number()) {
-        gen.sampling.repetition_penalty = static_cast<float>(rp->as_f64(1.0));
-    }
-    if (const auto* sd = root.get("seed"); sd && sd->is_number()) {
-        gen.sampling.seed = static_cast<uint64_t>(sd->as_i64(0));
-    }
+    apply_sampling_params(root, cfg, gen);
 
     bool include_stream_usage = true;
     if (const auto* so = root.get("stream_options"); so && so->is_object()) {
         if (const auto* iu = so->get("include_usage")) {
             include_stream_usage = iu->as_bool(true);
-        }
-    }
-
-    if (const auto* st = root.get("stop")) {
-        if (st->is_string() && !st->as_string().empty()) {
-            gen.stop_sequences.push_back(st->as_string());
-        } else if (st->is_array()) {
-            for (const auto& s : st->as_array()) {
-                if (s.is_string() && !s.as_string().empty()) gen.stop_sequences.push_back(s.as_string());
-            }
         }
     }
 
@@ -2150,7 +2256,8 @@ int run_openai_server(const ServerHooks& hooks,
                                        std::to_string(cfg.max_ctx) + "}]}");
             } else if (req.method == "GET" && req.path == "/metrics") {
                 send_json_response(cfd, 200, "OK", format_metrics_json(hooks, cfg));
-            } else if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/v1/messages")) {
+            } else if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/v1/completions" ||
+                                                req.path == "/v1/messages")) {
                 if (!is_client_disconnected(cfd)) {
                     last_activity = Clock::now();
                     std::string wake_err;
@@ -2162,6 +2269,8 @@ int run_openai_server(const ServerHooks& hooks,
                     } else if (!is_client_disconnected(cfd)) {
                         if (is_anthropic_path) {
                             handle_anthropic_messages(cfd, req.body, *eng, tokenizer, cfg);
+                        } else if (req.path == "/v1/completions") {
+                            handle_completions(cfd, req.body, *eng, tokenizer, cfg);
                         } else {
                             handle_chat_completions(cfd, req.body, *eng, tokenizer, cfg);
                         }

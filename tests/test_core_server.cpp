@@ -1891,6 +1891,27 @@ void test_anthropic_protocol() {
 }
 
 
+void test_completion_request() {
+    using namespace extensa::server;
+    CompletionRequest r;
+    std::string err;
+    auto parse = [&](const char* body) {
+        const auto parsed = extensa::json::parse(body);
+        EXTENSA_ASSERT(parsed.ok);
+        return parse_completion_request(parsed.value, r, err);
+    };
+    EXTENSA_ASSERT(parse(R"({"prompt":["hi"],"suffix":null,"n":1,"echo":false,"logprobs":null})"));
+    EXTENSA_ASSERT(r.prompt == "hi");
+    for (const char* bad : {R"({})", R"({"prompt":""})", R"({"prompt":5})", R"({"prompt":["a","b"]})",
+                            R"({"prompt":"a","suffix":"b"})", R"({"prompt":"a","echo":true})",
+                            R"({"prompt":"a","n":2})", R"({"prompt":"a","best_of":3})",
+                            R"({"prompt":"a","logprobs":0})"}) {
+        err.clear();
+        EXTENSA_ASSERT_MSG(!parse(bad) && !err.empty(), bad);
+    }
+    std::printf("[PASS] completion_request_parsing\n");
+}
+
 void test_http_transport_helpers() {
     using namespace extensa::server;
 

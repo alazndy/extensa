@@ -98,6 +98,19 @@ HttpReadStatus read_http_request(socket_t fd,
 // Constant-time auth check accepting `Authorization: Bearer <key>` or `x-api-key: <key>`.
 bool is_http_authorized(const HttpRequest& req, const ServerConfig& cfg);
 
+// Turns api-key file text into the ServerConfig::api_key form: one key per line, no blanks or # comments.
+std::string parse_api_keys(std::string_view text);
+
+// False only for a browser request (it carries Origin) that cors_origin does not allow.
+bool is_origin_allowed(const HttpRequest& req, const ServerConfig& cfg);
+
+struct CompletionRequest {
+    std::string prompt;
+};
+
+// Validates the /v1/completions fields that are specific to it (prompt and unsupported options).
+bool parse_completion_request(const json::Value& root, CompletionRequest& out, std::string& err);
+
 // Non-blocking peer disconnect check using poll/WSAPoll + non-blocking MSG_PEEK.
 bool is_client_disconnected(socket_t fd);
 
