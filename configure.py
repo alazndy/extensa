@@ -21,6 +21,7 @@ CORE_CXX = [
     "src/server/http_server.cpp",
     "src/server/tool_calling.cpp",
     "src/server/anthropic_protocol.cpp",
+    "src/server/responses_protocol.cpp",
 ]
 
 CORE_CU = [

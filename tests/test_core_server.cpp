@@ -1,3 +1,4 @@
+#include "extensa/server/responses_protocol.hpp"
 #include "test_common.hpp"
 
 void test_json() {
@@ -1890,6 +1891,64 @@ void test_anthropic_protocol() {
     std::printf("[PASS] anthropic_protocol (parse, thinking/effort, tool_use/tool_result, tool_choice, JSON & SSE formatter)\n");
 }
 
+
+void test_responses_protocol() {
+    using namespace extensa::server;
+    ResponsesRequest r;
+    std::string err;
+    const std::string body = R"({"model":"m","stream":true,"instructions":"sys A","reasoning":{"effort":"high"},
+      "parallel_tool_calls":false,"tool_choice":"auto",
+      "tools":[{"type":"function","name":"run","description":"d","parameters":{"type":"object","properties":{"z":{"type":"string"},"a":{"type":"integer"}}}},
+               {"type":"namespace","name":"agents","tools":[{"type":"function","name":"spawn","parameters":{"type":"object"}}]},
+               {"type":"web_search"}],
+      "input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"sys B"}]},
+               {"type":"message","role":"user","content":"hi \"there\""},
+               {"type":"reasoning","summary":[]},
+               {"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]},
+               {"type":"function_call","call_id":"c1","name":"run","arguments":"{\"z\":\"q\"}"},
+               {"type":"function_call","call_id":"c2","name":"spawn","namespace":"agents","arguments":"{}"},
+               {"type":"function_call_output","call_id":"c1","output":"done"},
+               {"type":"function_call_output","call_id":"c2","output":[{"type":"input_text","text":"two"}]}]})";
+    EXTENSA_ASSERT_MSG(translate_responses_request(body, 4096, r, err), err.c_str());
+    EXTENSA_ASSERT(r.namespaced.at("agents__spawn").first == "agents" && r.namespaced.at("agents__spawn").second == "spawn");
+
+    AnthropicRequest a;
+    std::string type, msg;
+    EXTENSA_ASSERT_MSG(parse_anthropic_messages_request(r.anthropic_body, AnthropicDefaults{}, a, type, msg), msg.c_str());
+    EXTENSA_ASSERT(a.stream && a.max_tokens == 4096 && a.chat_opts.reasoning_effort == "high");
+    EXTENSA_ASSERT(a.tool_choice.disable_parallel_tool_use);
+    EXTENSA_ASSERT(a.tool_names == (std::vector<std::string>{"run", "agents__spawn"}));
+    EXTENSA_ASSERT(a.messages.size() == 5);  // system, user, assistant(text + 2 calls), 2 tool results
+    EXTENSA_ASSERT(a.messages[0].role == "system" && a.messages[0].content == "sys A\n\nsys B");
+    EXTENSA_ASSERT(a.messages[1].content == "hi \"there\"");
+    EXTENSA_ASSERT(a.messages[2].content == "ok" && a.messages[2].tool_calls.size() == 2);
+    EXTENSA_ASSERT(a.messages[2].tool_calls[1].name == "agents__spawn");
+    EXTENSA_ASSERT(a.messages[3].role == "tool" && a.messages[3].tool_call_id == "c1" && a.messages[3].content == "done");
+    EXTENSA_ASSERT(a.messages[4].content == "two");
+    // Schema key order survives (prompt-cache and template parity).
+    EXTENSA_ASSERT(a.chat_opts.tools[0].find("\"z\"") < a.chat_opts.tools[0].find("\"a\""));
+
+    EXTENSA_ASSERT(translate_responses_request(R"({"input":"hello","max_output_tokens":7})", 4096, r, err));
+    EXTENSA_ASSERT(parse_anthropic_messages_request(r.anthropic_body, AnthropicDefaults{}, a, type, msg));
+    EXTENSA_ASSERT(a.max_tokens == 7 && a.messages.size() == 1 && !a.stream);
+
+    for (const char* bad : {"nope", R"({})", R"({"input":[]})", R"({"input":"a","previous_response_id":"x"})",
+                            R"({"input":"a","text":{"format":{"type":"json_schema"}}})",
+                            R"({"input":[{"type":"function_call","call_id":"c","name":"f","arguments":"1,\"x\":2"}]})",
+                            R"({"input":[{"type":"item_reference","id":"x"}]})"}) {
+        err.clear();
+        EXTENSA_ASSERT_MSG(!translate_responses_request(bad, 64, r, err) && !err.empty(), bad);
+    }
+
+    const std::string call = responses_function_call_item("fc_1", "c9", "spawn", "agents", "{\"a\":\"b\"}");
+    const auto item = extensa::json::parse(call);
+    EXTENSA_ASSERT(item.ok && item.value.get("namespace")->as_string() == "agents");
+    EXTENSA_ASSERT(item.value.get("arguments")->as_string() == "{\"a\":\"b\"}");
+    const auto done = extensa::json::parse(responses_object("r1", 5, "m", "completed", {call}, 3, 4, 1));
+    EXTENSA_ASSERT(done.ok && done.value.get("usage")->get("total_tokens")->as_i64() == 7);
+    EXTENSA_ASSERT(done.value.get("output")->as_array().size() == 1);
+    std::printf("[PASS] responses_protocol\n");
+}
 
 void test_http_transport_helpers() {
     using namespace extensa::server;

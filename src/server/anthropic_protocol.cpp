@@ -62,18 +62,6 @@ bool fail(std::string& err_type, std::string& err_msg, std::string_view msg,
     return false;
 }
 
-bool find_raw_member(std::string_view obj_raw, std::string_view key, std::string& out_val) {
-    std::vector<std::pair<std::string, std::string>> members;
-    if (!raw_object_members(obj_raw, members)) return false;
-    bool found = false;
-    for (auto& [k, v] : members) {
-        if (k == key) {
-            out_val = std::move(v);
-            found = true;
-        }
-    }
-    return found;
-}
 
 bool extract_tool_result_content(const json::Value* content, std::string& out, std::string& err_msg) {
     out.clear();
@@ -166,6 +154,19 @@ std::string format_usage_full(const AnthropicUsage& u) {
 }
 
 }  // namespace
+
+bool find_raw_member(std::string_view obj_raw, std::string_view key, std::string& out_val) {
+    std::vector<std::pair<std::string, std::string>> members;
+    if (!raw_object_members(obj_raw, members)) return false;
+    bool found = false;
+    for (auto& [k, v] : members) {
+        if (k == key) {
+            out_val = std::move(v);
+            found = true;
+        }
+    }
+    return found;
+}
 
 bool parse_anthropic_messages_request(std::string_view body,
                                       const AnthropicDefaults& defaults,

@@ -1,6 +1,7 @@
 #define EXTENSA_WIN_COMPAT_NET
 #include "extensa/core/win_compat.hpp"
 #include "extensa/server/http_server.hpp"
+#include "extensa/server/responses_protocol.hpp"
 #include "extensa/server/anthropic_protocol.hpp"
 #include "extensa/server/json_grammar.hpp"
 #include "extensa/server/stop_filter.hpp"
@@ -1508,33 +1509,11 @@ void handle_chat_completions(socket_t fd,
     }
 }
 
-void handle_anthropic_messages(socket_t fd,
-                               const std::string& body,
-                               ServeEngine& engine,
-                               const tokenizer::TiktokenTokenizer& tok,
-                               const ServerConfig& cfg) {
-    AnthropicDefaults defaults;
-    defaults.model_id = cfg.model_id;
-    defaults.reasoning_effort = cfg.default_effort;
-    defaults.temperature = cfg.default_temperature;
-    defaults.top_p = cfg.default_top_p;
-    defaults.top_k = cfg.default_top_k;
-
-    AnthropicRequest areq;
-    std::string err_type;
-    std::string err_msg;
-    if (!parse_anthropic_messages_request(body, defaults, areq, err_type, err_msg)) {
-        send_error_response(fd, /*anthropic_format=*/true, 400, "Bad Request",
-                            err_type.empty() ? "invalid_request_error" : err_type, err_msg);
-        return;
-    }
-
-    const int64_t created = static_cast<int64_t>(std::time(nullptr));
-    const uint64_t seq_no = g_req_seq.fetch_add(1, std::memory_order_relaxed) + 1;
-    const std::string msg_id = "msg_extensa_" + std::to_string(created) + "_" + std::to_string(seq_no);
-
-    GenerationParams gen;
-    gen.req_id = msg_id;
+bool build_generation(AnthropicRequest& areq,
+                      ServeEngine& engine,
+                      const tokenizer::TiktokenTokenizer& tok,
+                      GenerationParams& gen,
+                      std::string& err) {
     gen.messages = std::move(areq.messages);
     gen.images.reserve(areq.images.size());
     for (auto& ib : areq.images) {
@@ -1542,17 +1521,14 @@ void handle_anthropic_messages(socket_t fd,
     }
     if (!gen.images.empty()) {
         if (!engine.supports_vision()) {
-            send_error_response(fd, /*anthropic_format=*/true, 400, "Bad Request",
-                                "invalid_request_error", "active model backend does not support image inputs");
-            return;
+            err = "active model backend does not support image inputs";
+            return false;
         }
         for (const auto& img : gen.images) {
             std::string img_err;
             if (!engine.validate_image(img, img_err)) {
-                send_error_response(fd, /*anthropic_format=*/true, 400, "Bad Request",
-                                    "invalid_request_error",
-                                    "failed to decode image (" + img.media_type + "): " + img_err);
-                return;
+                err = "failed to decode image (" + img.media_type + "): " + img_err;
+                return false;
             }
         }
     }
@@ -1591,6 +1567,149 @@ void handle_anthropic_messages(socket_t fd,
     if (need_tc_runner) {
         gen.tool_choice_runner = std::make_unique<ToolChoiceRunner>(
             std::move(tc_spec), &tok, tok.special_id("<tool_call>"), tok.special_id("</tool_call>"));
+    }
+    return true;
+}
+
+void handle_responses(socket_t fd,
+                      const std::string& body,
+                      ServeEngine& engine,
+                      const tokenizer::TiktokenTokenizer& tok,
+                      const ServerConfig& cfg) {
+    auto bad_request = [fd](const std::string& msg) {
+        send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request", "invalid_request_error", msg);
+    };
+    ResponsesRequest rreq;
+    std::string err;
+    // Omitted max_output_tokens means the remaining context (OpenAI); run_generation clamps to max_ctx - prompt.
+    if (!translate_responses_request(body, engine.max_ctx(), rreq, err)) return bad_request(err);
+
+    AnthropicDefaults defaults;
+    defaults.model_id = cfg.model_id;
+    defaults.reasoning_effort = cfg.default_effort;
+    defaults.temperature = cfg.default_temperature;
+    defaults.top_p = cfg.default_top_p;
+    defaults.top_k = cfg.default_top_k;
+    AnthropicRequest areq;
+    std::string err_type;
+    if (!parse_anthropic_messages_request(rreq.anthropic_body, defaults, areq, err_type, err)) return bad_request(err);
+
+    GenerationParams gen;
+    const int64_t created = static_cast<int64_t>(std::time(nullptr));
+    const std::string suffix = std::to_string(created) + "_" +
+                               std::to_string(g_req_seq.fetch_add(1, std::memory_order_relaxed) + 1);
+    gen.req_id = "resp_extensa_" + suffix;
+    if (!build_generation(areq, engine, tok, gen, err)) return bad_request(err);
+
+    const std::string resp_id = gen.req_id;
+    const std::string msg_id = "msg_" + suffix;
+    const bool stream = areq.stream;
+    uint32_t sequence = 0;
+    auto event = [&](const std::string& type, const std::string& fields) {
+        return send_chunked_frame(fd, "event: " + type + "\ndata: {\"type\":\"" + type +
+                                          "\",\"sequence_number\":" + std::to_string(sequence++) + "," + fields + "}\n\n");
+    };
+
+    std::string text;
+    bool message_open = false;
+    GenerationCallbacks cb;
+    if (stream) {
+        cb.on_prefill_done = [&](uint32_t, uint32_t) -> bool {
+            return send_str(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
+                                    "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\n"
+                                    "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n") &&
+                   event("response.created", "\"response\":" + responses_object(resp_id, created, areq.model,
+                                                                              "in_progress", {}, 0, 0, 0));
+        };
+    }
+    cb.on_text_delta = [&](bool is_reasoning, std::string_view delta) -> bool {
+        if (is_reasoning) return true;
+        text.append(delta);
+        if (!stream) return true;
+        const std::string where = "\"item_id\":\"" + msg_id + "\",\"output_index\":0,\"content_index\":0";
+        if (!message_open) {
+            message_open = true;
+            if (!event("response.output_item.added",
+                       "\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"" + msg_id +
+                           "\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}") ||
+                !event("response.content_part.added",
+                       where + ",\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}")) {
+                return false;
+            }
+        }
+        return event("response.output_text.delta", where + ",\"delta\":\"" + json_escape(delta) + "\"");
+    };
+
+    GenerationResult res;
+    run_generation(fd, gen, engine, tok, cb, res);
+    if (res.prompt_invalid) return bad_request(res.err);
+    if (res.prefill_failed) {
+        send_error_response(fd, /*anthropic_format=*/false, 500, "Internal Server Error", "server_error", res.err);
+        return;
+    }
+    if (!res.client_alive || res.stop_reason == StopReasonKind::Cancelled) return;
+
+    std::vector<std::string> items;
+    if (!text.empty()) items.push_back(responses_message_item(msg_id, text));
+    for (size_t i = 0; i < res.tool_calls.size(); ++i) {
+        std::string name = res.tool_calls[i].name;
+        std::string name_space;
+        if (const auto it = rreq.namespaced.find(name); it != rreq.namespaced.end()) {
+            name_space = it->second.first;
+            name = it->second.second;
+        }
+        const std::string n = suffix + "_" + std::to_string(i);
+        items.push_back(responses_function_call_item("fc_" + n, "call_" + n, name, name_space,
+                                                     res.tool_calls[i].arguments_json));
+    }
+    const char* status = res.stop_reason == StopReasonKind::MaxTokens ? "incomplete" : "completed";
+    const std::string done = responses_object(resp_id, created, areq.model, status, items, res.prompt_tokens,
+                                              res.completion_tokens, res.cached_tokens);
+    if (!stream) {
+        send_json_response(fd, 200, "OK", done);
+        return;
+    }
+    // Tool calls are sent whole once generation ends; clients act on output_item.done.
+    for (size_t i = 0; i < items.size(); ++i) {
+        const std::string fields = "\"output_index\":" + std::to_string(i) + ",\"item\":" + items[i];
+        if (!(message_open && i == 0) && !event("response.output_item.added", fields)) return;
+        if (!event("response.output_item.done", fields)) return;
+    }
+    if (!event(std::string("response.") + status, "\"response\":" + done)) return;
+    send_str(fd, "0\r\n\r\n");
+}
+
+void handle_anthropic_messages(socket_t fd,
+                               const std::string& body,
+                               ServeEngine& engine,
+                               const tokenizer::TiktokenTokenizer& tok,
+                               const ServerConfig& cfg) {
+    AnthropicDefaults defaults;
+    defaults.model_id = cfg.model_id;
+    defaults.reasoning_effort = cfg.default_effort;
+    defaults.temperature = cfg.default_temperature;
+    defaults.top_p = cfg.default_top_p;
+    defaults.top_k = cfg.default_top_k;
+
+    AnthropicRequest areq;
+    std::string err_type;
+    std::string err_msg;
+    if (!parse_anthropic_messages_request(body, defaults, areq, err_type, err_msg)) {
+        send_error_response(fd, /*anthropic_format=*/true, 400, "Bad Request",
+                            err_type.empty() ? "invalid_request_error" : err_type, err_msg);
+        return;
+    }
+
+    const int64_t created = static_cast<int64_t>(std::time(nullptr));
+    const uint64_t seq_no = g_req_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    const std::string msg_id = "msg_extensa_" + std::to_string(created) + "_" + std::to_string(seq_no);
+
+    GenerationParams gen;
+    gen.req_id = msg_id;
+    std::string build_err;
+    if (!build_generation(areq, engine, tok, gen, build_err)) {
+        send_error_response(fd, /*anthropic_format=*/true, 400, "Bad Request", "invalid_request_error", build_err);
+        return;
     }
 
     auto make_tool_use_id = [&](size_t idx) {
@@ -2150,7 +2269,8 @@ int run_openai_server(const ServerHooks& hooks,
                                        std::to_string(cfg.max_ctx) + "}]}");
             } else if (req.method == "GET" && req.path == "/metrics") {
                 send_json_response(cfd, 200, "OK", format_metrics_json(hooks, cfg));
-            } else if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/v1/messages")) {
+            } else if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/v1/responses" ||
+                                                req.path == "/v1/messages")) {
                 if (!is_client_disconnected(cfd)) {
                     last_activity = Clock::now();
                     std::string wake_err;
@@ -2162,6 +2282,8 @@ int run_openai_server(const ServerHooks& hooks,
                     } else if (!is_client_disconnected(cfd)) {
                         if (is_anthropic_path) {
                             handle_anthropic_messages(cfd, req.body, *eng, tokenizer, cfg);
+                        } else if (req.path == "/v1/responses") {
+                            handle_responses(cfd, req.body, *eng, tokenizer, cfg);
                         } else {
                             handle_chat_completions(cfd, req.body, *eng, tokenizer, cfg);
                         }

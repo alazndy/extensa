@@ -54,6 +54,9 @@ struct AnthropicRequest {
     bool stream{false};
 };
 
+// Raw JSON text of one member of a JSON object, key order preserved.
+bool find_raw_member(std::string_view obj_raw, std::string_view key, std::string& out_val);
+
 // Parses and validates an Anthropic POST /v1/messages JSON request body into Qwen4 chat messages,
 // tool schemas, tool choice, thinking/effort config, and sampling parameters.
 // Returns false with `err_type` (e.g. "invalid_request_error") and `err_msg` on validation error.

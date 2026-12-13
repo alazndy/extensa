@@ -215,6 +215,7 @@ printf '{"type":"object","properties":{"name":{"type":"string"},"version":{"type
 
 ### HTTP Endpoints
 - `POST /v1/chat/completions` — OpenAI chat completions (SSE streaming, `<think>` separation, `reasoning_effort`, `developer` role, incremental streaming `tools` / `tool_calls` & `tool` messages, token-level forced `tool_choice` (`none` / `auto` / `required` / named function) + `parallel_tool_calls`, exact SSE `stop` sequences, `seed`, `repetition_penalty`, `stream_options.include_usage`, `response_format`: `json_object` / `json_schema`)
+- `POST /v1/responses` — OpenAI Responses API (SSE streaming, function and namespace tools; works with Codex). Stateless: `previous_response_id` and JSON output formats are rejected, hosted tools such as `web_search` are ignored, reasoning text is not returned
 - `POST /v1/messages` — Anthropic Messages API (SSE `message_start` / `content_block_*` / `message_delta` / `message_stop` & non-streaming JSON, `system` string/blocks, `thinking` + `output_config.effort`, incremental streaming `tool_use` / `tool_result`, `tool_choice` (`auto` / `none` / `any` / `tool`) + `disable_parallel_tool_use`, `stop_sequences`, `x-api-key` auth, Anthropic-formatted JSON errors)
 - `GET /v1/models` — Active model metadata (non-blocking fast path)
 - `GET /metrics` — Live JSON telemetry: active expert slots, overall & decode-only expert hit rates, speculative acceptance / Branch B wins / grammar-forced tokens, and Radix Prefix Cache deduplication stats

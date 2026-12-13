@@ -77,6 +77,7 @@ void test_tool_calling();
 void test_streaming_tool_call_parser();
 void test_tool_choice_runner();
 void test_anthropic_protocol();
+void test_responses_protocol();
 void test_http_transport_helpers();
 void test_p1_cpu_topology_physical_cores();
 void test_p1_iouring_timeout_and_pread_fallback();
